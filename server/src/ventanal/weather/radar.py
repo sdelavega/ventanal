@@ -7,13 +7,18 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from math import cos, isfinite, radians
+import json
+import logging
+from time import monotonic
 
+import httpx
 import numpy as np
 from PIL import Image, ImageFilter
 
 from ventanal.weather.data import USER_AGENT
 
 
+logger = logging.getLogger(__name__)
 IEM = 'https://mesonet.agron.iastate.edu/data/gis/images/4326/USCOMP/n0q_0'
 
 
@@ -109,35 +114,81 @@ def _crop_indices(image, world, bbox, size):
     return output
 
 
-def fetch_iem(bbox, size: tuple[int, int], client, cache_dir) -> Radar | None:
-    """Return fresh radar or None on any failure; radar itself is not cached.
+class _RadarError(Exception):
+    """A stage and a location-free reason suitable for the weather log."""
 
-    IEM's composite_n0q lookup table reserves index 0 for missing; index 1
-    is -32 dBZ, so the documented conversion is idx * 0.5 - 32.5.
-    cache_dir is retained for the shared caller interface.
-    """
+
+def _download(client, url, stage, deadline):
+    # HTTPX read timeouts bound inactivity. A peer sending a steady trickle
+    # needs a wall-clock limit too. Check native chunks without rebuffering.
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise _RadarError(f'{stage} deadline exceeded')
+    timeout = min(5.0, remaining)
     try:
-        def get(suffix):
-            response = client.get(IEM + suffix, headers={'User-Agent': USER_AGENT})
+        with client.stream('GET', url, headers={'User-Agent': USER_AGENT},
+                           timeout=timeout) as response:
             response.raise_for_status()
-            return response
+            body = bytearray()
+            for chunk in response.iter_bytes():
+                if monotonic() >= deadline:
+                    raise _RadarError(f'{stage} deadline exceeded')
+                body.extend(chunk)
+            if monotonic() >= deadline:
+                raise _RadarError(f'{stage} deadline exceeded')
+            return body
+    except httpx.TimeoutException:
+        raise _RadarError(f'{stage} timeout (I/O limit {timeout:.0f}s)') from None
+    except httpx.HTTPStatusError as exc:
+        raise _RadarError(f'{stage} HTTP {exc.response.status_code}') from None
+    except httpx.HTTPError as exc:
+        # Exception messages can contain the request URL or other private data.
+        raise _RadarError(f'{stage} {type(exc).__name__}') from None
 
-        valid = datetime.fromisoformat(get('.json').json()['meta']['valid'])
-        if valid.utcoffset() is None:
-            return None
-        valid = valid.astimezone(timezone.utc)
-        if datetime.now(timezone.utc) - valid > timedelta(minutes=30):
-            return None
-        world = get('.wld').text
-        payload = get('.png').content
-        with Image.open(BytesIO(payload)) as image:
-            if image.mode != 'P':
-                return None
+
+def _metadata(client, deadline):
+    payload = _download(client, IEM + '.json', 'metadata', deadline)
+    try:
+        valid = datetime.fromisoformat(json.loads(payload)['meta']['valid'])
+    except (ValueError, KeyError, TypeError):
+        raise _RadarError('metadata missing or invalid timestamp') from None
+    if valid.utcoffset() is None:
+        raise _RadarError('metadata timestamp has no timezone')
+    return valid.astimezone(timezone.utc)
+
+
+def _composite_levels(bbox, size, client, deadline):
+    world = _download(client, IEM + '.wld', 'composite world file', deadline).decode()
+    payload = _download(client, IEM + '.png', 'composite PNG', deadline)
+    with Image.open(BytesIO(payload)) as image:
+        if image.format != 'PNG' or image.mode != 'P':
+            raise _RadarError('composite expected an indexed PNG')
+        try:
             indices = _crop_indices(image, world, bbox, size)
-        levels = dbz_to_level(indices.astype(np.float32) * 0.5 - 32.5)
-        levels[indices == 0] = 0
+        except ValueError:
+            raise _RadarError('composite invalid world file') from None
+    # IEM uses index 0 for missing and index 1 for -32 dBZ.
+    return dbz_to_level(indices.astype(np.float32) * 0.5 - 32.5)
+
+
+def fetch_iem(bbox, size: tuple[int, int], client, cache_dir) -> Radar | None:
+    """Return fresh radar or log one location-free warning on failure."""
+    deadline = monotonic() + 45
+    stage = 'viewport'
+    try:
+        _validate_view(bbox, size)
+        stage = 'metadata'
+        valid = _metadata(client, min(deadline, monotonic() + 10))
+        age = datetime.now(timezone.utc) - valid
+        if age > timedelta(minutes=30):
+            logger.warning('radar stale: valid %s age %d min',
+                           valid.strftime('%Y-%m-%dT%H:%MZ'), age // timedelta(minutes=1))
+            return None
+        stage = 'composite'
+        levels = _composite_levels(bbox, size, client, min(deadline, monotonic() + 22))
         return Radar(levels, valid)
-    except Exception:
-        # This interface deliberately treats transport, parsing and decoding
-        # failures alike, allowing the caller to display radar unavailable.
-        return None
+    except _RadarError as exc:
+        logger.warning('radar unavailable: %s', exc)
+    except Exception as exc:
+        logger.warning('radar unavailable: %s %s', stage, type(exc).__name__)
+    return None

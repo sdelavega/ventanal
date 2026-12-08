@@ -11,6 +11,7 @@ from PIL import Image
 import pytest
 import shapefile
 
+from ventanal.weather import radar as radar_module
 from ventanal.weather.radar import bbox_around, dbz_to_level, fetch_iem
 from ventanal.weather.basemap import basemap
 
@@ -61,6 +62,59 @@ def test_fetch_failure_none(tmp_path):
         raise httpx.ConnectError('offline')
     with httpx.Client(transport=httpx.MockTransport(fail)) as client:
         assert fetch_iem(BBOX, (4, 4), client, tmp_path) is None
+
+
+def test_stale_warns_once_before_downloading_an_image(tmp_path, caplog):
+    seen = []
+    valid = datetime.now(timezone.utc) - timedelta(minutes=52)
+
+    def respond(request):
+        seen.append(request.url.path)
+        return httpx.Response(200, json={'meta': {'valid': valid.isoformat()}})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        assert fetch_iem(BBOX, (4, 4), client, tmp_path) is None
+    assert len(seen) == 1 and seen[0].endswith('/n0q_0.json')
+    assert caplog.messages == [f'radar stale: valid {valid:%Y-%m-%dT%H:%MZ} age 52 min']
+
+
+def test_metadata_timeout_keeps_location_out_of_warning(tmp_path, caplog):
+    def respond(request):
+        raise httpx.ReadTimeout('private test bbox and ZIP', request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        assert fetch_iem(BBOX, (4, 4), client, tmp_path) is None
+    assert caplog.messages == ['radar unavailable: metadata timeout (I/O limit 5s)']
+
+
+def test_composite_trickle_hits_deadline_and_closes(tmp_path, monkeypatch, caplog):
+    elapsed = 0
+    closed = False
+    monkeypatch.setattr(radar_module, 'monotonic', lambda: elapsed)
+
+    class SlowStream(httpx.SyncByteStream):
+        def __iter__(self):
+            nonlocal elapsed
+            for _ in range(100):
+                elapsed += 1
+                yield b'x'
+
+        def close(self):
+            nonlocal closed
+            closed = True
+
+    def respond(request):
+        if request.url.path.endswith('.json'):
+            valid = datetime.now(timezone.utc).isoformat()
+            return httpx.Response(200, json={'meta': {'valid': valid}})
+        if request.url.path.endswith('.wld'):
+            return httpx.Response(200, text='1 0 0 -1 0 3')
+        return httpx.Response(200, stream=SlowStream())
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        assert fetch_iem(BBOX, (4, 4), client, tmp_path) is None
+    assert elapsed == 22 and closed
+    assert caplog.messages == ['radar unavailable: composite PNG deadline exceeded']
 
 
 def test_index_mapping(tmp_path):
